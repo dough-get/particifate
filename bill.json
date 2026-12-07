@@ -1,0 +1,30 @@
+[
+  {
+    "id": 1,
+    "source": "정부",
+    "category": "입법현황",
+    "title": "법령안명 예시",
+    "dept": "소관부처명 · 소관부서명",
+    "dday": "입법현황",
+    "endDate": "-",
+    "summary": "주요내용 또는 제개정이유 요약이 표시됩니다.",
+    "url": "https://www.lawmaking.go.kr/rest/govLmSts/2000000139607.html",
+    "detail": {
+      "ogLmPpSeq": "2000000139607",
+      "lsNm": "법령안명 예시",
+      "asndOfiNm": "소관부처명",
+      "asndDptNm": "소관부서명",
+      "lsClsNm": "법률",
+      "lmTpNm": "일부개정",
+      "bgtAttdYn": "N",
+      "abYn": "Y",
+      "lmPlnIncludeYn": "Y",
+      "lmPpCts": "[주요내용]\n주요내용 예시",
+      "telNo": "02-0000-0000",
+      "faxNo": "-",
+      "email": "example@korea.kr",
+      "mgrUsrNm": "담당자명"
+    },
+    "files": []
+  }
+]
