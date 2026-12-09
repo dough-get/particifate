@@ -1,7 +1,7 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
-import time
 from datetime import datetime
 from pathlib import Path
 import xml.etree.ElementTree as ET
@@ -12,13 +12,12 @@ BASE_DIR = Path(__file__).resolve().parent
 # 1) 국회 의안 API 엔드포인트
 ASSEMBLY_API_ENDPOINT = "https://open.assembly.go.kr/portal/openapi/nknalejkafmvgzmpt"
 
-# 2) 정부 입법예고 목록 / 상세 API 엔드포인트
+# 2) 정부 입법예고 목록 / 상세 API 엔드포인트 (ogLmPpSeq / mappingLbicId / announceType)
 GOV_NOTICE_LIST_URL = "https://opinion.lawmaking.go.kr/rest/ogLmPp.xml"
-GOV_NOTICE_DETAIL_TEMPLATE = "https://opinion.lawmaking.go.kr/rest/ogLmPp/{lbic_id}.xml"
-
-# 3) 정부 입법현황 목록 / 상세 API 엔드포인트
-GOV_STATUS_LIST_URL = "https://www.lawmaking.go.kr/rest/govLmSts.xml"
-GOV_STATUS_DETAIL_TEMPLATE = "https://www.lawmaking.go.kr/rest/govLmSts/{lbic_id}.xml"
+GOV_NOTICE_DETAIL_TEMPLATES = [
+    "https://opinion.lawmaking.go.kr/rest/ogLmPp/{seq}/{mapping_id}/{ann_type}.xml",
+    "https://www.lawmaking.go.kr/rest/ogLmPp/{seq}/{mapping_id}/{ann_type}.xml",
+]
 
 
 # .env 파일에서 환경변수를 읽어 현재 프로세스 환경변수(os.environ)에 주입합니다.
@@ -79,14 +78,6 @@ def find_first_text(parent: ET.Element, candidates: list[str]) -> str:
             text = clean_text("".join(elem.itertext()))
             if text:
                 return text
-
-    root_lower = {el.tag.lower(): el for el in parent.iter()}
-    for name in candidates:
-        elem = root_lower.get(name.lower())
-        if elem is not None:
-            text = clean_text("".join(elem.itertext()))
-            if text:
-                return text
     return ""
 
 
@@ -101,22 +92,31 @@ def node_to_dict(node: ET.Element) -> dict:
     return result
 
 
-# 상세 XML에서 첨부파일(FileName, FileDownLink 등) 목록을 추출합니다.
+# 상세 XML에서 첨부파일 목록을 추출합니다.
 def extract_files_from_xml(root: ET.Element) -> list[dict]:
     files = []
     seen_urls = set()
 
-    # 쌍으로 반복되는 컨테이너 탐색
     for parent in root.iter():
-        fn = find_first_text(parent, ["FileName", "fileName", "atchFileNm", "orgFileNm"])
-        fu = find_first_text(parent, ["FileDownLink", "fileDownLink", "fileDownUrl", "atchFileUrl"])
-        if fn and fu and fu not in seen_urls:
-            seen_urls.add(fu)
-            files.append({
-                "category": "첨부파일",
-                "name": fn,
-                "url": fu,
-            })
+        step_label = find_first_text(
+            parent,
+            ["lbPrcStsCdGrpNm", "rcvbFlClsCdNm", "flClsCdNm", "category"],
+        ) or "첨부파일"
+
+        pairs = [
+            (["FileName", "fileName", "atchFileNm", "orgFileNm"], ["fileDownLinkUrl", "FileDownLink", "fileDownLink", "fileDownUrl"]),
+            (["FileName2", "fileName2"], ["fileDown2LinkUrl", "FileDown2Link", "fileDown2Link"]),
+        ]
+        for name_tags, url_tags in pairs:
+            fn = find_first_text(parent, name_tags)
+            fu = find_first_text(parent, url_tags)
+            if fu and fu not in seen_urls:
+                seen_urls.add(fu)
+                files.append({
+                    "category": step_label,
+                    "name": fn or "법령_첨부파일",
+                    "url": fu,
+                })
 
     return files
 
@@ -164,12 +164,13 @@ def normalize_assembly_bill(rec: dict, idx: int) -> dict | None:
     }
 
 
-# 국회 오픈 API 목록을 페이지 단위로 나눠 최대 max_items(기본 500건)까지 가져옵니다.
-def fetch_assembly_bills(api_key: str, max_items: int = 500, page_size: int = 100) -> list[dict]:
+# 국회 오픈 API 목록을 페이지 단위로 나눠 최대 max_items(기본 10000건), page_size(기본 1000건)씩 가져옵니다.
+def fetch_assembly_bills(api_key: str, max_items: int = 10000, page_size: int = 1000) -> list[dict]:
     if not api_key:
         return []
 
     result = []
+    seen_keys = set()
     p_index = 1
 
     while len(result) < max_items:
@@ -180,7 +181,7 @@ def fetch_assembly_bills(api_key: str, max_items: int = 500, page_size: int = 10
             "pIndex": p_index,
             "pSize": current_size,
         }
-        res = requests.get(ASSEMBLY_API_ENDPOINT, params=params, timeout=15)
+        res = requests.get(ASSEMBLY_API_ENDPOINT, params=params, timeout=20)
         print(f"[국회 API] pIndex={p_index}, pSize={current_size}, 상태코드={res.status_code}")
         res.raise_for_status()
 
@@ -188,14 +189,22 @@ def fetch_assembly_bills(api_key: str, max_items: int = 500, page_size: int = 10
         if not rows:
             break
 
+        added = 0
         for rec in rows:
+            dedup_key = clean_text(rec.get("BILL_ID") or rec.get("BILL_NO") or rec.get("BILL_NAME"))
+            if dedup_key and dedup_key in seen_keys:
+                continue
+            if dedup_key:
+                seen_keys.add(dedup_key)
+
             item = normalize_assembly_bill(rec, len(result) + 1)
             if item:
                 result.append(item)
+                added += 1
                 if len(result) >= max_items:
                     break
 
-        if len(rows) < current_size:
+        if added == 0:
             break
 
         p_index += 1
@@ -204,40 +213,58 @@ def fetch_assembly_bills(api_key: str, max_items: int = 500, page_size: int = 10
     return result
 
 
-# 단일 URL에서 상세 XML을 조회해 (상세 딕셔너리, 첨부파일 리스트)를 반환합니다.
-def fetch_detail_xml(url: str, oc: str) -> tuple[dict, list[dict]]:
-    res = requests.get(url, params={"OC": oc}, timeout=15)
-    res.raise_for_status()
-    root = ET.fromstring(res.text)
+# 입법예고 단건 상세 조회 워커
+def _fetch_single_notice_detail(idx: int, stub: dict, oc: str) -> tuple[int, str, dict, list[dict], str | None]:
+    seq = stub["ogLmPpSeq"]
+    mapping_id = stub["mappingLbicId"]
+    ann_type = stub["announceType"]
+    default_url = GOV_NOTICE_DETAIL_TEMPLATES[0].format(
+        seq=seq, mapping_id=mapping_id, ann_type=ann_type
+    )
 
-    ret_msg = find_first_text(root, ["retMsg"])
-    if ret_msg and ret_msg != "200":
-        return {}, []
+    last_err = None
+    for tmpl in GOV_NOTICE_DETAIL_TEMPLATES:
+        url = tmpl.format(seq=seq, mapping_id=mapping_id, ann_type=ann_type)
+        try:
+            res = requests.get(url, params={"OC": oc}, timeout=12)
+            if res.status_code != 200:
+                continue
+            root = ET.fromstring(res.text)
+            ret_msg = find_first_text(root, ["retMsg"])
+            if ret_msg and ret_msg != "200":
+                continue
+            detail_dict = node_to_dict(root)
+            files = extract_files_from_xml(root)
+            if detail_dict:
+                return idx, url, detail_dict, files, None
+        except Exception as exc:
+            last_err = f"{seq}/{mapping_id}/{ann_type} 조회 실패: {exc}"
 
-    detail_dict = node_to_dict(root)
-    files = extract_files_from_xml(root)
-    return detail_dict, files
+    return idx, default_url, {}, [], last_err
 
 
-# 정부 입법예고 목록(<ApiList04Vo>)을 받은 뒤 유효한 lbicId마다 상세 정보를 조회해 병합합니다.
-def fetch_gov_notice_list(
+# [입법예고] 1단계: ogLmPpSeq / mappingLbicId / announceType 추출 -> 2단계: 병렬 상세 조회 및 반영
+def fetch_gov_notices_separated(
     oc: str,
-    max_items: int = 100,
-    page_size: int = 20,
-    delay_sec: float = 0.05,
+    max_items: int = 10000,
+    page_size: int = 1000,
+    max_workers: int = 20,
 ) -> list[dict]:
     if not oc:
         return []
 
-    result = []
-    seen_seqs = set()
+    stubs = []
+    seen_keys = set()
     page_index = 1
 
-    # 1단계: 목록 수집
-    while len(result) < max_items:
-        params = {"OC": oc, "pageIndex": page_index, "pageSize": page_size}
-        res = requests.get(GOV_NOTICE_LIST_URL, params=params, timeout=20)
-        print(f"[정부 입법예고 목록] pageIndex={page_index}, 상태코드={res.status_code}")
+    while len(stubs) < max_items:
+        req_size = min(page_size, max_items - len(stubs))
+        res = requests.get(
+            GOV_NOTICE_LIST_URL,
+            params={"OC": oc, "pageIndex": page_index, "pageSize": req_size},
+            timeout=25,
+        )
+        print(f"[입법예고 목록] pageIndex={page_index}, pageSize={req_size}, 상태코드={res.status_code}")
         res.raise_for_status()
 
         root = ET.fromstring(res.text)
@@ -245,257 +272,163 @@ def fetch_gov_notice_list(
         if not nodes:
             break
 
-        added_in_page = 0
+        added = 0
         for node in nodes:
-            title = find_first_text(node, ["lsNm", "lsNmKo"])
-            if not title:
-                continue
-
             seq = find_first_text(node, ["ogLmPpSeq"])
-            dedup_key = seq or f"{title}|{find_first_text(node, ['pntcNo'])}"
-            if dedup_key in seen_seqs:
-                continue
-            seen_seqs.add(dedup_key)
-
-            dept = find_first_text(node, ["asndOfiNm", "cptOfiOrgNm"]) or "정부 소관"
-            ls_cls = find_first_text(node, ["lsClsNm", "lsKndNm"])
-            pntc_no = find_first_text(node, ["pntcNo"])
-            st_yd = find_first_text(node, ["stYd"])
-            ed_yd = find_first_text(node, ["edYd"])
-            lbic_id = find_first_text(node, ["mappingLbicId", "lbicId"])
+            mapping_id = find_first_text(node, ["mappingLbicId", "lbicId"]) or "0"
             ann_type = find_first_text(node, ["announceType"]) or "TYPE5"
+            title = find_first_text(node, ["lsNm", "lsNmKo"])
 
-            file_name = find_first_text(node, ["FileName", "fileName"])
-            file_url = find_first_text(node, ["FileDownLink", "fileDownLink"])
-            files = []
-            if file_name or file_url:
-                files.append({
-                    "category": "법령안 파일",
-                    "name": file_name or "법령안_첨부파일",
-                    "url": file_url,
-                })
+            if not seq or not title:
+                continue
 
-            summary_parts = []
-            if ls_cls:
-                summary_parts.append(f"구분: {ls_cls}")
-            if pntc_no:
-                summary_parts.append(f"공고번호: {pntc_no}")
-            if st_yd or ed_yd:
-                summary_parts.append(f"예고기간: {st_yd or '-'} ~ {ed_yd or '-'}")
-            summary = " | ".join(summary_parts) or "상세 내용은 국민참여입법센터에서 확인하세요."
+            dedup_key = f"{seq}|{mapping_id}|{ann_type}"
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
 
-            detail = node_to_dict(node)
-            detail["sourceType"] = "입법예고"
-            if lbic_id and lbic_id != "0":
-                detail["lbicId"] = lbic_id
-
-            link = (
-                f"https://opinion.lawmaking.go.kr/rest/ogLmPp/{lbic_id}.xml"
-                if (lbic_id and lbic_id != "0")
-                else (
-                    f"https://opinion.lawmaking.go.kr/rest/ogLmPp/{seq}/{lbic_id or '0'}/{ann_type}.html"
-                    if seq
-                    else "https://opinion.lawmaking.go.kr"
-                )
-            )
-
-            result.append({
-                "id": len(result) + 1,
-                "source": "정부",
-                "category": "입법예고",
-                "title": title,
-                "dept": dept,
-                "dday": calc_dday(ed_yd),
-                "endDate": ed_yd or "미정",
-                "summary": summary,
-                "url": link,
-                "detail": detail,
-                "files": files,
+            stubs.append({
+                "ogLmPpSeq": seq,
+                "mappingLbicId": mapping_id,
+                "announceType": ann_type,
+                "listData": node_to_dict(node),
             })
-            added_in_page += 1
-            if len(result) >= max_items:
+            added += 1
+            if len(stubs) >= max_items:
                 break
 
-        if added_in_page == 0:
+        if added == 0:
             break
         page_index += 1
 
-    # 2단계: 추출된 유효 lbicId마다 상세 XML 조회 후 병합
-    detail_success = 0
-    for item in result:
-        lbic_id = clean_text(item["detail"].get("lbicId") or item["detail"].get("mappingLbicId"))
-        if not lbic_id or lbic_id == "0":
+    print(f"[입법예고 1단계] 추출된 대상(seq/mappingLbicId/announceType): {len(stubs)}건")
+
+    detail_map = {}
+    detail_ok = 0
+    total = len(stubs)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(_fetch_single_notice_detail, i, stub, oc): i
+            for i, stub in enumerate(stubs, start=1)
+        }
+        done_count = 0
+        for future in as_completed(futures):
+            done_count += 1
+            i, fetched_url, detail_data, detail_files, err = future.result()
+            if err:
+                print(f"[입법예고 상세] ({i}/{total}) {err}")
+            if detail_data:
+                detail_ok += 1
+            detail_map[i] = (fetched_url, detail_data, detail_files)
+            if done_count % 100 == 0 or done_count == total:
+                print(f"[입법예고 상세] 진행: {done_count}/{total}건 (상세 반영 {detail_ok}건)")
+
+    items = []
+    for idx, stub in enumerate(stubs, start=1):
+        seq = stub["ogLmPpSeq"]
+        mapping_id = stub["mappingLbicId"]
+        ann_type = stub["announceType"]
+
+        merged = dict(stub["listData"])
+        merged["ogLmPpSeq"] = seq
+        merged["mappingLbicId"] = mapping_id
+        merged["announceType"] = ann_type
+        merged["sourceType"] = "입법예고"
+
+        default_url = GOV_NOTICE_DETAIL_TEMPLATES[0].format(
+            seq=seq, mapping_id=mapping_id, ann_type=ann_type
+        )
+        fetched_url, detail_data, detail_files = detail_map.get(idx, (default_url, {}, []))
+        if detail_data:
+            merged.update(detail_data)
+        final_url = fetched_url or default_url
+
+        title = clean_text(merged.get("lsNm") or merged.get("lsNmKo"))
+        if not title:
             continue
 
-        detail_url = GOV_NOTICE_DETAIL_TEMPLATE.format(lbic_id=lbic_id)
-        try:
-            detail_data, detail_files = fetch_detail_xml(detail_url, oc)
-            if detail_data:
-                item["detail"].update(detail_data)
-                reason = clean_text(
-                    detail_data.get("rrRsn")
-                    or detail_data.get("essCts")
-                    or detail_data.get("ogLmPpCts")
-                    or detail_data.get("cts")
-                )
-                if reason:
-                    item["summary"] = reason[:220] + ("..." if len(reason) > 220 else "")
-                if detail_files:
-                    existing_urls = {f["url"] for f in item["files"] if f.get("url")}
-                    for df in detail_files:
-                        if df["url"] not in existing_urls:
-                            item["files"].append(df)
-                detail_success += 1
-        except Exception as exc:
-            print(f"[정부 입법예고 상세] lbicId={lbic_id} 조회 실패: {exc}")
+        dept = clean_text(merged.get("asndOfiNm") or merged.get("cptOfiOrgNm")) or "정부 소관"
+        ed_yd = clean_text(merged.get("edYd"))
+        st_yd = clean_text(merged.get("stYd"))
+        ls_cls = clean_text(merged.get("lsClsNm") or merged.get("lsKndNm"))
+        pntc_no = clean_text(merged.get("pntcNo"))
 
-        if delay_sec > 0:
-            time.sleep(delay_sec)
+        reason = clean_text(
+            merged.get("rrRsn")
+            or merged.get("essCts")
+            or merged.get("ogLmPpCts")
+            or merged.get("cts")
+        )
+        if reason:
+            summary = reason[:220] + ("..." if len(reason) > 220 else "")
+        else:
+            parts = [
+                p
+                for p in [
+                    f"구분: {ls_cls}" if ls_cls else "",
+                    f"공고번호: {pntc_no}" if pntc_no else "",
+                    f"예고기간: {st_yd or '-'} ~ {ed_yd or '-'}" if (st_yd or ed_yd) else "",
+                ]
+                if p
+            ]
+            summary = " | ".join(parts) or "입법예고 상세 정보"
 
-    print(f"[정부 입법예고] 목록 {len(result)}건 수집 / 상세 {detail_success}건 반영")
-    return result
+        files = []
+        seen_urls = set()
+        fn = clean_text(merged.get("FileName") or merged.get("fileName"))
+        fu = clean_text(merged.get("FileDownLink") or merged.get("fileDownLink") or merged.get("fileDownLinkUrl"))
+        if fn or fu:
+            files.append({"category": "법령안 파일", "name": fn or "법령안_첨부파일", "url": fu})
+            if fu:
+                seen_urls.add(fu)
+        for df in detail_files:
+            if df.get("url") and df["url"] not in seen_urls:
+                seen_urls.add(df["url"])
+                files.append(df)
 
+        items.append({
+            "id": len(items) + 1,
+            "source": "정부",
+            "category": "입법예고",
+            "title": title,
+            "dept": dept,
+            "dday": calc_dday(ed_yd),
+            "endDate": ed_yd or "미정",
+            "summary": summary,
+            "url": final_url,
+            "detail": merged,
+            "files": files,
+        })
 
-# 정부 입법현황 목록(<ApiList01Vo>)을 받은 뒤 각 lbicId마다 상세 정보를 조회해 병합합니다.
-def fetch_gov_status_list(
-    oc: str,
-    max_items: int = 100,
-    page_size: int = 20,
-    delay_sec: float = 0.05,
-) -> list[dict]:
-    if not oc:
-        return []
-
-    result = []
-    seen_ids = set()
-    page_index = 1
-
-    # 1단계: 목록 수집
-    while len(result) < max_items:
-        params = {"OC": oc, "pageIndex": page_index, "pageSize": page_size}
-        res = requests.get(GOV_STATUS_LIST_URL, params=params, timeout=20)
-        print(f"[정부 입법현황 목록] pageIndex={page_index}, 상태코드={res.status_code}")
-        res.raise_for_status()
-
-        root = ET.fromstring(res.text)
-        nodes = [el for el in root.iter() if el.tag.lower() == "apilist01vo"]
-        if not nodes:
-            break
-
-        added_in_page = 0
-        for node in nodes:
-            title = find_first_text(node, ["lsNmKo", "lsNm"])
-            if not title:
-                continue
-
-            lbic_id = find_first_text(node, ["lbicId"])
-            dedup_key = lbic_id or f"{title}|{find_first_text(node, ['lbPrcStsDt'])}"
-            if dedup_key in seen_ids:
-                continue
-            seen_ids.add(dedup_key)
-
-            dept = find_first_text(node, ["cptOfiOrgNm", "asndOfiNm"]) or "정부 소관"
-            ls_knd = find_first_text(node, ["lsKndNm"])
-            rr_fr = find_first_text(node, ["rrFrNm"])
-            stage = find_first_text(node, ["lbPrcStsNm"]) or "입법현황"
-            sts_dt = find_first_text(node, ["lbPrcStsDt"])
-
-            summary_parts = []
-            if ls_knd:
-                summary_parts.append(f"법령구분: {ls_knd}")
-            if rr_fr:
-                summary_parts.append(f"제개정: {rr_fr}")
-            if sts_dt:
-                summary_parts.append(f"단계일: {sts_dt}")
-            summary = " | ".join(summary_parts) or "입법현황 상세 정보를 확인하세요."
-
-            detail = node_to_dict(node)
-            detail["sourceType"] = "입법현황"
-            link = (
-                GOV_STATUS_DETAIL_TEMPLATE.format(lbic_id=lbic_id)
-                if lbic_id
-                else "https://www.lawmaking.go.kr"
-            )
-
-            result.append({
-                "id": len(result) + 1,
-                "source": "정부",
-                "category": "입법현황",
-                "title": title,
-                "dept": dept,
-                "dday": stage,
-                "endDate": sts_dt or "-",
-                "summary": summary,
-                "url": link,
-                "detail": detail,
-                "files": [],
-            })
-            added_in_page += 1
-            if len(result) >= max_items:
-                break
-
-        if added_in_page == 0:
-            break
-        page_index += 1
-
-    # 2단계: 추출된 모든 lbicId마다 상세 XML 조회 후 병합
-    detail_success = 0
-    for idx, item in enumerate(result, start=1):
-        lbic_id = clean_text(item["detail"].get("lbicId"))
-        if not lbic_id or lbic_id == "0":
-            continue
-
-        detail_url = GOV_STATUS_DETAIL_TEMPLATE.format(lbic_id=lbic_id)
-        try:
-            detail_data, detail_files = fetch_detail_xml(detail_url, oc)
-            if detail_data:
-                item["detail"].update(detail_data)
-                reason = clean_text(
-                    detail_data.get("rrRsn")
-                    or detail_data.get("essCts")
-                    or detail_data.get("strCts")
-                )
-                if reason:
-                    item["summary"] = reason[:220] + ("..." if len(reason) > 220 else "")
-                if detail_files:
-                    item["files"] = detail_files
-                detail_success += 1
-        except Exception as exc:
-            print(f"[정부 입법현황 상세] ({idx}/{len(result)}) lbicId={lbic_id} 조회 실패: {exc}")
-
-        if delay_sec > 0:
-            time.sleep(delay_sec)
-
-    print(f"[정부 입법현황] 목록 {len(result)}건 수집 / 상세 {detail_success}건 반영")
-    return result
+    print(f"[입법예고 2단계] 최종 반영: {len(items)}건 (상세 XML 반영 {detail_ok}건)")
+    return items
 
 
-# 환경변수를 불러와 국회·정부 목록 및 lbicId 상세 정보를 수집하고 저장 건수를 출력합니다.
 def main():
     load_env_file(str(BASE_DIR / ".env"))
 
     assembly_key = os.getenv("ASSEMBLY_API_KEY", "").strip()
     gov_oc = (os.getenv("GOV_API_OC") or os.getenv("GOV_API_KEY") or "").strip()
 
-    print(f"[설정 확인] ASSEMBLY_API_KEY 존재: {bool(assembly_key)}, GOV_API_OC 존재: {bool(gov_oc)}")
+    print(f"[설정 확인] ASSEMBLY_API_KEY={bool(assembly_key)}, GOV_API_OC={bool(gov_oc)}")
 
     assembly_items = []
-    gov_notice_items = []
-    gov_status_items = []
+    notice_items = []
 
-    for label, target_list, fn in [
-        ("국회 API", assembly_items, lambda: fetch_assembly_bills(assembly_key, max_items=500, page_size=100)),
-        ("정부 입법예고", gov_notice_items, lambda: fetch_gov_notice_list(gov_oc, max_items=100, page_size=20)),
-        ("정부 입법현황", gov_status_items, lambda: fetch_gov_status_list(gov_oc, max_items=100, page_size=20)),
-    ]:
-        try:
-            target_list.extend(fn())
-        except Exception as exc:
-            print(f"[{label}] 수집 중 오류 발생: {exc}")
+    try:
+        assembly_items = fetch_assembly_bills(assembly_key, max_items=10000, page_size=1000)
+    except Exception as exc:
+        print(f"[국회 API] 오류 발생: {exc}")
 
-    combined = assembly_items + gov_notice_items + gov_status_items
+    try:
+        notice_items = fetch_gov_notices_separated(gov_oc, max_items=10000, page_size=1000, max_workers=20)
+    except Exception as exc:
+        print(f"[정부 입법예고] 오류 발생: {exc}")
+
+    combined = assembly_items + notice_items
     if not combined:
-        print("저장할 데이터가 없습니다. .env의 인증키(ASSEMBLY_API_KEY, GOV_API_OC)를 확인해 주세요.")
+        print("저장할 데이터가 없습니다.")
         return
 
     for idx, bill in enumerate(combined, start=1):
@@ -506,9 +439,9 @@ def main():
         json.dump(combined, f, ensure_ascii=False, indent=2)
 
     print(
-        f"bill.json 저장 완료 ({out_path}) - "
+        f"bill.json 저장 완료 ({out_path}) -> "
         f"총 {len(combined)}건 "
-        f"(국회: {len(assembly_items)}건, 정부 입법예고: {len(gov_notice_items)}건, 정부 입법현황: {len(gov_status_items)}건)"
+        f"(국회: {len(assembly_items)}건, 정부 입법예고: {len(notice_items)}건)"
     )
 
 
