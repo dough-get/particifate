@@ -618,7 +618,7 @@
             <tr><th>식별번호 / 의안번호</th><td>${escapeHtml(d.ogLmPpSeq || d.BILL_NO || "-")}</td></tr>
             <tr><th>입법예고명 / 법률안명</th><td>${escapeHtml(decodeHtmlEntities(d.lsNm || d.BILL_NAME || selectedBill.title || "-"))}</td></tr>
             <tr><th>예고 안내 / 제안자</th><td>${escapeHtml(decodeHtmlEntities(d.asndOfiNm || d.PROPOSER || "-"))}</td></tr>
-            <tr><th>부서 명 / 소관위원회</th><td>${escapeHtml(decodeHtmlEntities(d.asndDptNm || d.CURR_COMMITTEE || selectedBill.dept || "-"))}</td></tr>
+            <tr><th>부서명 / 소관위원회</th><td>${escapeHtml(decodeHtmlEntities(d.asndDptNm || d.CURR_COMMITTEE || selectedBill.dept || "-"))}</td></tr>
             <tr><th>입법형식 / 대수</th><td>${escapeHtml(decodeHtmlEntities(d.lmTpNm || (d.AGE ? `${d.AGE}대` : "") || "-"))}</td></tr>
             <tr><th>법령종류 / 제안자구분</th><td>${escapeHtml(decodeHtmlEntities(d.lsClsNm || d.PROPOSER_KIND_CD || "-"))}</td></tr>
             <tr><th>예고기간 / 마감일</th><td>${escapeHtml(d.stYd ? `${d.stYd} ~ ` : "")}${escapeHtml(d.edYd || d.NOTI_ED_DT || selectedBill.endDate || "-")}</td></tr>
