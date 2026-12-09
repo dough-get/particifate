@@ -271,7 +271,7 @@
 <body>
   <header>
     <h1>진행 중 입법예고 목록</h1>
-    <p>현재 국민 의견을 접수 중인 진행 중 국회·정부 입법예고 안건을 한눈에 확인하세요.</p>
+    <p>현재 국민 의견을 접수 중인 진행 중 국회·정부 입법예고 안건을 마감 임박순으로 확인하세요.</p>
   </header>
 
   <nav class="controls" aria-label="법안 필터">
@@ -307,6 +307,8 @@
   </div>
 
   <script>
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
     let bills = [];
     let currentFilter = "ALL";
     let searchKeyword = "";
@@ -450,28 +452,60 @@
       return dt;
     }
 
-    function isOpenBill(bill) {
+    function getEndDate(bill) {
       const d = bill.detail || {};
       const candidateDate = bill.endDate || d.edYd || d.NOTI_ED_DT || "";
-      const endDt = parseDateValue(candidateDate);
-      const today = getTodayStart();
+      return parseDateValue(candidateDate);
+    }
 
+    function getRemainingDays(bill) {
+      const endDt = getEndDate(bill);
       if (endDt) {
-        return endDt >= today;
+        const today = getTodayStart();
+        return Math.round((endDt.getTime() - today.getTime()) / MS_PER_DAY);
       }
 
       const ddayStr = String(bill.dday ?? "").trim();
-      if (!ddayStr || ddayStr === "진행중" || ddayStr === "D-Day") {
-        return true;
-      }
-      if (ddayStr === "마감") {
-        return false;
-      }
+      if (ddayStr === "D-Day") return 0;
       const dMatch = ddayStr.match(/^D-(-?\d+)$/i);
       if (dMatch) {
-        return Number(dMatch[1]) >= 0;
+        return Number(dMatch[1]);
       }
 
+      return null;
+    }
+
+    function compareBillsByUrgency(a, b) {
+      const daysA = getRemainingDays(a);
+      const daysB = getRemainingDays(b);
+
+      if (daysA !== null && daysB !== null) {
+        if (daysA !== daysB) return daysA - daysB;
+      } else if (daysA !== null) {
+        return -1;
+      } else if (daysB !== null) {
+        return 1;
+      }
+
+      const endA = getEndDate(a);
+      const endB = getEndDate(b);
+      if (endA && endB && endA.getTime() !== endB.getTime()) {
+        return endA.getTime() - endB.getTime();
+      }
+
+      const titleA = decodeHtmlEntities(a.title || "");
+      const titleB = decodeHtmlEntities(b.title || "");
+      return titleA.localeCompare(titleB, "ko");
+    }
+
+    function isOpenBill(bill) {
+      const days = getRemainingDays(bill);
+      if (days !== null) {
+        return days >= 0;
+      }
+
+      const ddayStr = String(bill.dday ?? "").trim();
+      if (ddayStr === "마감") return false;
       return true;
     }
 
@@ -479,19 +513,21 @@
       const openBills = bills.filter(isOpenBill);
       const keyword = searchKeyword.toLowerCase();
 
-      const filtered = openBills.filter((bill) => {
-        const matchSource = currentFilter === "ALL" || bill.source === currentFilter;
-        const title = decodeHtmlEntities(bill.title ?? "").toLowerCase();
-        const dept = decodeHtmlEntities(bill.dept ?? "").toLowerCase();
-        const summary = decodeHtmlEntities(bill.summary ?? "").toLowerCase();
-        const matchText =
-          title.includes(keyword) ||
-          dept.includes(keyword) ||
-          summary.includes(keyword);
-        return matchSource && matchText;
-      });
+      const filtered = openBills
+        .filter((bill) => {
+          const matchSource = currentFilter === "ALL" || bill.source === currentFilter;
+          const title = decodeHtmlEntities(bill.title ?? "").toLowerCase();
+          const dept = decodeHtmlEntities(bill.dept ?? "").toLowerCase();
+          const summary = decodeHtmlEntities(bill.summary ?? "").toLowerCase();
+          const matchText =
+            title.includes(keyword) ||
+            dept.includes(keyword) ||
+            summary.includes(keyword);
+          return matchSource && matchText;
+        })
+        .sort(compareBillsByUrgency);
 
-      countEl.textContent = `진행 중 표시: ${filtered.length}건`;
+      countEl.textContent = `진행 중 표시: ${filtered.length}건 (마감 임박순)`;
 
       if (filtered.length === 0) {
         listEl.innerHTML = `<div class="status-box">마감되지 않은 조건 일치 입법예고 안건이 없습니다.</div>`;
