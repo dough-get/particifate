@@ -266,6 +266,12 @@
       white-space: nowrap;
     }
     .download-link:hover { background: #1e40af; }
+    .file-help-note {
+      margin-top: 12px;
+      font-size: 12px;
+      color: #64748b;
+      line-height: 1.5;
+    }
   </style>
 </head>
 <body>
@@ -383,6 +389,16 @@
         return escapeHtml(trimmed);
       }
       return "";
+    }
+
+    function normalizeDownloadUrl(url) {
+      const trimmed = String(url ?? "").trim();
+      if (!trimmed) return "";
+      const upgraded = trimmed.replace(
+        /^http:\/\/(www\.lawmaking\.go\.kr|opinion\.lawmaking\.go\.kr)\//i,
+        "https://$1/"
+      );
+      return sanitizeUrl(upgraded);
     }
 
     function getOfficialPageUrl(bill) {
@@ -632,12 +648,12 @@
           modalBodyEl.innerHTML = `<div class="status-box">등록된 법령안 파일 또는 첨부파일이 없습니다.</div>`;
           return;
         }
-        modalBodyEl.innerHTML = files.map((file) => {
-          const safeFileUrl = sanitizeUrl(file.url);
+        const itemsHtml = files.map((file) => {
+          const safeFileUrl = normalizeDownloadUrl(file.url);
           const safeName = escapeHtml(decodeHtmlEntities(file.name || "다운로드 파일"));
           const safeCat = escapeHtml(decodeHtmlEntities(file.category || "파일"));
           const dlBtn = safeFileUrl
-            ? `<a class="download-link" href="${safeFileUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer">다운로드</a>`
+            ? `<a class="download-link" href="${safeFileUrl}" target="_blank" rel="noopener noreferrer">열기 / 다운로드</a>`
             : `<span class="meta">링크 없음</span>`;
 
           return `
@@ -650,6 +666,13 @@
             </div>
           `;
         }).join("");
+
+        modalBodyEl.innerHTML = `
+          ${itemsHtml}
+          <p class="file-help-note">
+            ※ 브라우저에서 보안 경고가 뜨거나 다운로드가 막히면, 다운로드 창(<code>Ctrl + J</code>)에서 확인하거나 공식 입법예고 상세 페이지에서 직접 내려받아 주세요.
+          </p>
+        `;
       }
     }
 
