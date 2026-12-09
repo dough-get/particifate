@@ -653,7 +653,7 @@
           const safeName = escapeHtml(decodeHtmlEntities(file.name || "다운로드 파일"));
           const safeCat = escapeHtml(decodeHtmlEntities(file.category || "파일"));
           const dlBtn = safeFileUrl
-            ? `<a class="download-link" href="${safeFileUrl}" target="_blank" rel="noopener noreferrer">열기 / 다운로드</a>`
+            ? `<a class="download-link" href="${safeFileUrl}" target="_blank" rel="noopener noreferrer">다운로드</a>`
             : `<span class="meta">링크 없음</span>`;
 
           return `
