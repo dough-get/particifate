@@ -196,6 +196,9 @@
       border-color: #0f172a;
       font-weight: bold;
     }
+    .tab-btn.hidden {
+      display: none;
+    }
     .info-table {
       width: 100%;
       border-collapse: collapse;
@@ -215,12 +218,13 @@
       font-weight: 600;
     }
     .content-box {
-      white-space: pre-line;
-      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.75;
       font-size: 14px;
       color: #1e293b;
       background: #f8fafc;
-      padding: 14px;
+      padding: 16px;
       border-radius: 8px;
       border: 1px solid #e2e8f0;
       margin-bottom: 16px;
@@ -267,7 +271,7 @@
 <body>
   <header>
     <h1>진행 중 입법예고 목록</h1>
-    <p>현재 국민 의견을 접수 중인 국회·정부 입법예고 및 입법현황 안건을 한눈에 확인하세요.</p>
+    <p>현재 국민 의견을 접수 중인 진행 중 국회·정부 입법예고 안건을 한눈에 확인하세요.</p>
   </header>
 
   <nav class="controls" aria-label="법안 필터">
@@ -294,7 +298,7 @@
 
       <div class="tab-bar" role="tablist">
         <button type="button" class="tab-btn active" data-tab="overview">기본 정보</button>
-        <button type="button" class="tab-btn" data-tab="content">예고 내용·연락처</button>
+        <button type="button" class="tab-btn" data-tab="content" id="content-tab-btn">예고 내용·연락처</button>
         <button type="button" class="tab-btn" data-tab="files" id="files-tab-btn">파일 다운로드</button>
       </div>
 
@@ -319,6 +323,7 @@
     const modalBodyEl = document.getElementById("modal-tab-body");
     const closeModalBtn = document.getElementById("close-modal-btn");
     const tabButtons = document.querySelectorAll(".tab-btn");
+    const contentTabBtn = document.getElementById("content-tab-btn");
     const filesTabBtn = document.getElementById("files-tab-btn");
 
     function escapeHtml(value) {
@@ -330,6 +335,46 @@
         .replace(/'/g, "&#39;");
     }
 
+    function decodeHtmlEntities(raw) {
+      let text = String(raw ?? "");
+      if (!text) return "";
+
+      if (/<[a-zA-Z/][^>]*>/.test(text)) {
+        const tmp = document.createElement("div");
+        tmp.innerHTML = text;
+        text = tmp.textContent || tmp.innerText || "";
+      }
+
+      const namedMap = {
+        "&nbsp;": " ",
+        "&middot;": "·",
+        "&amp;": "&",
+        "&lt;": "<",
+        "&gt;": ">",
+        "&quot;": '"',
+        "&#39;": "'",
+        "&apos;": "'",
+      };
+      text = text.replace(/&(nbsp|middot|amp|lt|gt|quot|apos|#39);/gi, (m) => namedMap[m.toLowerCase()] ?? m);
+      text = text.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
+      text = text.replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+
+      return text.replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ").trim();
+    }
+
+    function formatNoticeText(raw) {
+      let text = decodeHtmlEntities(raw);
+      if (!text) return "";
+
+      text = text.replace(/\s*(?=(?:[1-9]\.\s*(?:개정이유|주요내용|의견제출|그\s*밖의\s*사항)))/g, "\n\n");
+      text = text.replace(/\s+(?=[가-하]\.\s)/g, "\n  ");
+      text = text.replace(/\s+(?=[1-9]\)\s)/g, "\n    ");
+      text = text.replace(/\s*(?=※)/g, "\n\n");
+      text = text.replace(/\s+-\s+(?=(?:일반우편|전자우편|문의|팩스|전화|주소))/g, "\n  - ");
+
+      return text.replace(/\n{3,}/g, "\n\n").trim();
+    }
+
     function sanitizeUrl(url) {
       const trimmed = String(url ?? "").trim();
       if (/^https?:\/\//i.test(trimmed)) {
@@ -338,13 +383,107 @@
       return "";
     }
 
+    function getOfficialPageUrl(bill) {
+      const rawUrl = String(bill.url ?? "").trim();
+      const d = bill.detail || {};
+
+      if (bill.source === "정부") {
+        const seq = String(d.ogLmPpSeq ?? "").trim();
+        if (seq && seq !== "0") {
+          return `https://opinion.lawmaking.go.kr/gcom/ogLmPp/${encodeURIComponent(seq)}`;
+        }
+
+        const lbicId = String(d.lbicId ?? "").trim();
+        const mappingId = String(d.mappingLbicId ?? "").trim();
+        const govId = (lbicId && lbicId !== "0")
+          ? lbicId
+          : (mappingId && mappingId !== "0" ? mappingId : "");
+
+        if (govId) {
+          return `https://opinion.lawmaking.go.kr/lmSts/govLm/${encodeURIComponent(govId)}/detailRP`;
+        }
+
+        const isRestXml = /\/rest\/ogLmPp/i.test(rawUrl) || /\.xml(\?|$)/i.test(rawUrl);
+        if (!rawUrl || isRestXml) {
+          return "https://opinion.lawmaking.go.kr";
+        }
+      }
+
+      return rawUrl;
+    }
+
+    function getTodayStart() {
+      const now = new Date();
+      return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    }
+
+    function parseDateValue(rawDate) {
+      if (!rawDate) return null;
+      const str = String(rawDate).trim();
+      if (!str || str === "미정" || str === "-") return null;
+
+      const parts = str.match(/\d+/g);
+      if (!parts || parts.length === 0) return null;
+
+      let year, month, day;
+      if (parts.length >= 3) {
+        year = Number(parts[0]);
+        month = Number(parts[1]);
+        day = Number(parts[2]);
+      } else {
+        const digits = parts.join("");
+        if (digits.length < 8) return null;
+        year = Number(digits.slice(0, 4));
+        month = Number(digits.slice(4, 6));
+        day = Number(digits.slice(6, 8));
+      }
+
+      if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
+      const dt = new Date(year, month - 1, day);
+      if (
+        dt.getFullYear() !== year ||
+        dt.getMonth() !== month - 1 ||
+        dt.getDate() !== day
+      ) {
+        return null;
+      }
+      return dt;
+    }
+
+    function isOpenBill(bill) {
+      const d = bill.detail || {};
+      const candidateDate = bill.endDate || d.edYd || d.NOTI_ED_DT || "";
+      const endDt = parseDateValue(candidateDate);
+      const today = getTodayStart();
+
+      if (endDt) {
+        return endDt >= today;
+      }
+
+      const ddayStr = String(bill.dday ?? "").trim();
+      if (!ddayStr || ddayStr === "진행중" || ddayStr === "D-Day") {
+        return true;
+      }
+      if (ddayStr === "마감") {
+        return false;
+      }
+      const dMatch = ddayStr.match(/^D-(-?\d+)$/i);
+      if (dMatch) {
+        return Number(dMatch[1]) >= 0;
+      }
+
+      return true;
+    }
+
     function renderBills() {
+      const openBills = bills.filter(isOpenBill);
       const keyword = searchKeyword.toLowerCase();
-      const filtered = bills.filter((bill) => {
+
+      const filtered = openBills.filter((bill) => {
         const matchSource = currentFilter === "ALL" || bill.source === currentFilter;
-        const title = String(bill.title ?? "").toLowerCase();
-        const dept = String(bill.dept ?? "").toLowerCase();
-        const summary = String(bill.summary ?? "").toLowerCase();
+        const title = decodeHtmlEntities(bill.title ?? "").toLowerCase();
+        const dept = decodeHtmlEntities(bill.dept ?? "").toLowerCase();
+        const summary = decodeHtmlEntities(bill.summary ?? "").toLowerCase();
         const matchText =
           title.includes(keyword) ||
           dept.includes(keyword) ||
@@ -352,10 +491,10 @@
         return matchSource && matchText;
       });
 
-      countEl.textContent = `표시 중: ${filtered.length}건 (전체 ${bills.length}건)`;
+      countEl.textContent = `진행 중 표시: ${filtered.length}건`;
 
       if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="status-box">조건에 맞는 입법예고 안건이 없습니다.</div>`;
+        listEl.innerHTML = `<div class="status-box">마감되지 않은 조건 일치 입법예고 안건이 없습니다.</div>`;
         return;
       }
 
@@ -364,14 +503,14 @@
         const sourceClass = bill.source === "정부" ? "badge-gov" : "badge-asm";
         const ddayText = escapeHtml(bill.dday || "진행중");
         const endDateText = escapeHtml(bill.endDate || "미정");
-        const titleText = escapeHtml(bill.title || "제목 없음");
-        const deptText = escapeHtml(bill.dept || "소관 미상");
-        const summaryText = escapeHtml(bill.summary || "");
-        const safeUrl = sanitizeUrl(bill.url);
-        const fileCount = Array.isArray(bill.files) ? bill.files.length : 0;
+        const titleText = escapeHtml(decodeHtmlEntities(bill.title || "제목 없음"));
+        const deptText = escapeHtml(decodeHtmlEntities(bill.dept || "소관 미상"));
+        const summaryText = escapeHtml(decodeHtmlEntities(bill.summary || ""));
+        const safeUrl = sanitizeUrl(getOfficialPageUrl(bill));
+        const fileCount = bill.source === "국회" ? 0 : (Array.isArray(bill.files) ? bill.files.length : 0);
 
         const linkHtml = safeUrl
-          ? `<a class="link-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">공식 페이지 ↗</a>`
+          ? `<a class="link-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">의견 남기러 가기 ↗</a>`
           : "";
 
         return `
@@ -401,8 +540,22 @@
       });
     }
 
+    function syncModalTabsForBill(bill) {
+      const isAssembly = bill?.source === "국회";
+      contentTabBtn.classList.toggle("hidden", isAssembly);
+      filesTabBtn.classList.toggle("hidden", isAssembly);
+      if (isAssembly && currentTab !== "overview") {
+        currentTab = "overview";
+      }
+      tabButtons.forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.tab === currentTab);
+      });
+    }
+
     function renderModalTab() {
       if (!selectedBill) return;
+      syncModalTabsForBill(selectedBill);
+
       const d = selectedBill.detail || {};
       const files = Array.isArray(selectedBill.files) ? selectedBill.files : [];
       filesTabBtn.textContent = `파일 다운로드 (${files.length})`;
@@ -411,22 +564,31 @@
         modalBodyEl.innerHTML = `
           <table class="info-table">
             <tr><th>식별번호 / 의안번호</th><td>${escapeHtml(d.ogLmPpSeq || d.BILL_NO || "-")}</td></tr>
-            <tr><th>입법예고명 / 법률안명</th><td>${escapeHtml(d.lsNm || d.BILL_NAME || selectedBill.title || "-")}</td></tr>
-            <tr><th>예고 안내 / 제안자</th><td>${escapeHtml(d.asndOfiNm || d.PROPOSER || "-")}</td></tr>
-            <tr><th>부서 명 / 소관위원회</th><td>${escapeHtml(d.asndDptNm || d.CURR_COMMITTEE || selectedBill.dept || "-")}</td></tr>
-            <tr><th>입법형식 / 대수</th><td>${escapeHtml(d.lmTpNm || (d.AGE ? `${d.AGE}대` : "") || "-")}</td></tr>
-            <tr><th>법령종류 / 제안자구분</th><td>${escapeHtml(d.lsClsNm || d.PROPOSER_KIND_CD || "-")}</td></tr>
+            <tr><th>입법예고명 / 법률안명</th><td>${escapeHtml(decodeHtmlEntities(d.lsNm || d.BILL_NAME || selectedBill.title || "-"))}</td></tr>
+            <tr><th>예고 안내 / 제안자</th><td>${escapeHtml(decodeHtmlEntities(d.asndOfiNm || d.PROPOSER || "-"))}</td></tr>
+            <tr><th>부서 명 / 소관위원회</th><td>${escapeHtml(decodeHtmlEntities(d.asndDptNm || d.CURR_COMMITTEE || selectedBill.dept || "-"))}</td></tr>
+            <tr><th>입법형식 / 대수</th><td>${escapeHtml(decodeHtmlEntities(d.lmTpNm || (d.AGE ? `${d.AGE}대` : "") || "-"))}</td></tr>
+            <tr><th>법령종류 / 제안자구분</th><td>${escapeHtml(decodeHtmlEntities(d.lsClsNm || d.PROPOSER_KIND_CD || "-"))}</td></tr>
             <tr><th>예고기간 / 마감일</th><td>${escapeHtml(d.stYd ? `${d.stYd} ~ ` : "")}${escapeHtml(d.edYd || d.NOTI_ED_DT || selectedBill.endDate || "-")}</td></tr>
             <tr><th>조회수</th><td>${escapeHtml(d.readCnt || "-")}</td></tr>
           </table>
         `;
       } else if (currentTab === "content") {
+        const rawContent =
+          d.lmPpCts ||
+          d.ogLmPpCts ||
+          d.cts ||
+          d.rrRsn ||
+          selectedBill.summary ||
+          "내용 없음";
+        const formattedContent = formatNoticeText(rawContent);
+
         modalBodyEl.innerHTML = `
-          <div class="content-box">${escapeHtml(d.lmPpCts || selectedBill.summary || "내용 없음")}</div>
+          <div class="content-box">${escapeHtml(formattedContent)}</div>
           <table class="info-table">
-            <tr><th>전화번호</th><td>${escapeHtml(d.telNo || "-")}</td></tr>
-            <tr><th>팩스번호</th><td>${escapeHtml(d.faxNo || "-")}</td></tr>
-            <tr><th>이메일</th><td>${escapeHtml(d.email || "-")}</td></tr>
+            <tr><th>전화번호</th><td>${escapeHtml(decodeHtmlEntities(d.telNo || "-"))}</td></tr>
+            <tr><th>팩스번호</th><td>${escapeHtml(decodeHtmlEntities(d.faxNo || "-"))}</td></tr>
+            <tr><th>이메일</th><td>${escapeHtml(decodeHtmlEntities(d.email || "-"))}</td></tr>
           </table>
         `;
       } else if (currentTab === "files") {
@@ -436,8 +598,8 @@
         }
         modalBodyEl.innerHTML = files.map((file) => {
           const safeFileUrl = sanitizeUrl(file.url);
-          const safeName = escapeHtml(file.name || "다운로드 파일");
-          const safeCat = escapeHtml(file.category || "파일");
+          const safeName = escapeHtml(decodeHtmlEntities(file.name || "다운로드 파일"));
+          const safeCat = escapeHtml(decodeHtmlEntities(file.category || "파일"));
           const dlBtn = safeFileUrl
             ? `<a class="download-link" href="${safeFileUrl}" download="${safeName}" target="_blank" rel="noopener noreferrer">다운로드</a>`
             : `<span class="meta">링크 없음</span>`;
@@ -458,8 +620,8 @@
     function openDetailModal(bill, tab = "overview") {
       selectedBill = bill;
       currentTab = tab;
-      modalTitleEl.textContent = bill.title || "입법예고 상세";
-      tabButtons.forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === tab));
+      modalTitleEl.textContent = decodeHtmlEntities(bill.title || "입법예고 상세");
+      syncModalTabsForBill(bill);
       renderModalTab();
       modalEl.classList.add("open");
       modalEl.setAttribute("aria-hidden", "false");
@@ -473,6 +635,7 @@
 
     tabButtons.forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (btn.classList.contains("hidden")) return;
         currentTab = btn.dataset.tab;
         tabButtons.forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
