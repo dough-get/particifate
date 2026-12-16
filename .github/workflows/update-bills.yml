@@ -4,7 +4,7 @@ on:
   schedule:
     # 매일 KST 00:00 (UTC 15:00) 실행
     - cron: "0 15 * * *"
-  workflow_dispatch: {} # Actions 탭에서 수동 즉시 실행용
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -38,6 +38,7 @@ jobs:
           if git diff --staged --quiet; then
             echo "변경된 내용이 없습니다."
           else
-            git commit -m "chore: update bill.json ($(date +'%Y-%m-%d %H:%M KST'))"
+            KST_TIME=$(TZ="Asia/Seoul" date +"%Y-%m-%d %H:%M KST")
+            git commit -m "chore: update bill.json (${KST_TIME})"
             git push
           fi
