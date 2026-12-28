@@ -13,10 +13,19 @@ BASE_DIR = Path(__file__).resolve().parent
 ASSEMBLY_API_ENDPOINT = "https://open.assembly.go.kr/portal/openapi/nknalejkafmvgzmpt"
 
 # 2) 정부 입법예고 목록 / 상세 API 엔드포인트 (ogLmPpSeq / mappingLbicId / announceType)
-GOV_NOTICE_LIST_URL = "https://opinion.lawmaking.go.kr/rest/ogLmPp.xml"
+GOV_NOTICE_LIST_URL = "https://www.lawmaking.go.kr/rest/ogLmPp.xml"
 GOV_NOTICE_DETAIL_TEMPLATES = [
-    "https://opinion.lawmaking.go.kr/rest/ogLmPp/{seq}/{mapping_id}/{ann_type}.xml",
-    "https://www.lawmaking.go.kr/rest/ogLmPp/{seq}/{mapping_id}/{ann_type}.xml",
+    "https://www.lawmaking.go.kr/rest/ogLmPp.xml/{seq}/{mapping_id}/{ann_type}.xml"
+  ]
+
+FILE_NAME_TAGS = [
+    "FileName", "fileName", "atchFileNm", "orgFileNm", "flNm", "atchFileName",
+    "FileName2", "fileName2",
+]
+FILE_URL_TAGS = [
+    "fileDownLinkUrl", "FileDownLink", "fileDownLink", "fileDownUrl",
+    "fileDown2LinkUrl", "FileDown2Link", "fileDown2Link",
+    "downUrl", "atchFileUrl", "flUrl", "fileUrl",
 ]
 
 
@@ -44,6 +53,13 @@ def clean_text(raw) -> str:
     return re.sub(r"\s+", " ", no_tags).strip()
 
 
+# URL 문자열의 앞뒤 공백과 제어문자를 제거합니다.
+def clean_url(raw) -> str:
+    if raw is None:
+        return ""
+    return re.sub(r"[\r\n\t]+", "", str(raw)).strip()
+
+
 # '2026. 12. 9.' 또는 '20261209' 형태의 날짜 문자열에서 D-Day 라벨을 계산합니다.
 def calc_dday(end_str: str) -> str:
     if not end_str:
@@ -68,14 +84,15 @@ def calc_dday(end_str: str) -> str:
 
 
 # XML 요소에서 후보 태그명 중 첫 번째로 값이 있는 텍스트를 찾습니다.
-def find_first_text(parent: ET.Element, candidates: list[str]) -> str:
+def find_first_text(parent: ET.Element, candidates: list[str], is_url: bool = False) -> str:
     lower_map = {child.tag.lower(): child for child in parent}
     for name in candidates:
         elem = parent.find(name)
         if elem is None:
             elem = lower_map.get(name.lower())
         if elem is not None:
-            text = clean_text("".join(elem.itertext()))
+            raw_joined = "".join(elem.itertext())
+            text = clean_url(raw_joined) if is_url else clean_text(raw_joined)
             if text:
                 return text
     return ""
@@ -104,12 +121,14 @@ def extract_files_from_xml(root: ET.Element) -> list[dict]:
         ) or "첨부파일"
 
         pairs = [
-            (["FileName", "fileName", "atchFileNm", "orgFileNm"], ["fileDownLinkUrl", "FileDownLink", "fileDownLink", "fileDownUrl"]),
-            (["FileName2", "fileName2"], ["fileDown2LinkUrl", "FileDown2Link", "fileDown2Link"]),
+            (["FileName", "fileName", "atchFileNm", "orgFileNm", "flNm", "atchFileName"],
+             ["fileDownLinkUrl", "FileDownLink", "fileDownLink", "fileDownUrl", "downUrl", "atchFileUrl", "flUrl", "fileUrl"]),
+            (["FileName2", "fileName2"],
+             ["fileDown2LinkUrl", "FileDown2Link", "fileDown2Link"]),
         ]
         for name_tags, url_tags in pairs:
-            fn = find_first_text(parent, name_tags)
-            fu = find_first_text(parent, url_tags)
+            fn = find_first_text(parent, name_tags, is_url=False)
+            fu = find_first_text(parent, url_tags, is_url=True)
             if fu and fu not in seen_urls:
                 seen_urls.add(fu)
                 files.append({
@@ -137,7 +156,7 @@ def normalize_assembly_bill(rec: dict, idx: int) -> dict | None:
     committee = clean_text(rec.get("CURR_COMMITTEE"))
     proposer = clean_text(rec.get("PROPOSER"))
     end_date = clean_text(rec.get("NOTI_ED_DT")) or "미정"
-    link_url = clean_text(rec.get("LINK_URL")) or "https://likms.assembly.go.kr/bill/main.do"
+    link_url = clean_url(rec.get("LINK_URL")) or "https://likms.assembly.go.kr/bill/main.do"
     dept = committee or proposer or "국회 소관"
 
     summary_parts = []
@@ -230,12 +249,9 @@ def _fetch_single_notice_detail(idx: int, stub: dict, oc: str) -> tuple[int, str
             if res.status_code != 200:
                 continue
             root = ET.fromstring(res.text)
-            ret_msg = find_first_text(root, ["retMsg"])
-            if ret_msg and ret_msg != "200":
-                continue
             detail_dict = node_to_dict(root)
             files = extract_files_from_xml(root)
-            if detail_dict:
+            if detail_dict or files:
                 return idx, url, detail_dict, files, None
         except Exception as exc:
             last_err = f"{seq}/{mapping_id}/{ann_type} 조회 실패: {exc}"
@@ -318,7 +334,7 @@ def fetch_gov_notices_separated(
             i, fetched_url, detail_data, detail_files, err = future.result()
             if err:
                 print(f"[입법예고 상세] ({i}/{total}) {err}")
-            if detail_data:
+            if detail_data or detail_files:
                 detail_ok += 1
             detail_map[i] = (fetched_url, detail_data, detail_files)
             if done_count % 100 == 0 or done_count == total:
@@ -376,16 +392,32 @@ def fetch_gov_notices_separated(
 
         files = []
         seen_urls = set()
-        fn = clean_text(merged.get("FileName") or merged.get("fileName"))
-        fu = clean_text(merged.get("FileDownLink") or merged.get("fileDownLink") or merged.get("fileDownLinkUrl"))
+
+        fn = ""
+        for tag in FILE_NAME_TAGS:
+            if merged.get(tag):
+                fn = clean_text(merged.get(tag))
+                break
+
+        fu = ""
+        for tag in FILE_URL_TAGS:
+            if merged.get(tag):
+                fu = clean_url(merged.get(tag))
+                break
+
         if fn or fu:
             files.append({"category": "법령안 파일", "name": fn or "법령안_첨부파일", "url": fu})
             if fu:
                 seen_urls.add(fu)
         for df in detail_files:
-            if df.get("url") and df["url"] not in seen_urls:
-                seen_urls.add(df["url"])
-                files.append(df)
+            df_url = clean_url(df.get("url"))
+            if df_url and df_url not in seen_urls:
+                seen_urls.add(df_url)
+                files.append({
+                    "category": df.get("category") or "첨부파일",
+                    "name": df.get("name") or "법령_첨부파일",
+                    "url": df_url,
+                })
 
         items.append({
             "id": len(items) + 1,
