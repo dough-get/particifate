@@ -46,12 +46,28 @@
       border-color: #1d4ed8;
       font-weight: bold;
     }
+    .filter-tools {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    select.control-select {
+      padding: 8px 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #334155;
+      font-size: 14px;
+      cursor: pointer;
+      max-width: 220px;
+    }
     input[type="search"] {
       padding: 8px 12px;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
       font-size: 14px;
-      width: 240px;
+      width: 210px;
       max-width: 100%;
     }
     .count-bar {
@@ -196,9 +212,7 @@
       border-color: #0f172a;
       font-weight: bold;
     }
-    .tab-btn.hidden {
-      display: none;
-    }
+    .tab-btn.hidden { display: none; }
     .info-table {
       width: 100%;
       border-collapse: collapse;
@@ -277,16 +291,28 @@
 <body>
   <header>
     <h1>진행 중 입법예고 목록</h1>
-    <p>현재 국민 의견을 접수 중인 진행 중 국회·정부 입법예고 안건을 마감 임박순으로 확인하세요.</p>
+    <p>현재 국민 의견을 접수 중인 국회·정부 입법예고 및 입법현황 안건을 한눈에 확인하세요. (마감일 KST 18:00 기준)</p>
   </header>
 
-  <nav class="controls" aria-label="법안 필터">
+  <nav class="controls" aria-label="법안 필터 및 정렬">
     <div class="btn-group">
       <button type="button" class="filter-btn active" data-type="ALL">전체</button>
       <button type="button" class="filter-btn" data-type="정부">정부입법</button>
       <button type="button" class="filter-btn" data-type="국회">국회(의원발의)</button>
     </div>
-    <input type="search" id="search-input" placeholder="법안명 또는 소관부처 검색..." />
+    <div class="filter-tools">
+      <select id="dept-select" class="control-select" aria-label="소관부처 필터">
+        <option value="ALL">소관부처 전체</option>
+      </select>
+      <select id="sort-select" class="control-select" aria-label="정렬 기준">
+        <option value="dday-asc">마감 임박순 (D-Day 가까운 순)</option>
+        <option value="dday-desc">마감 여유순 (D-Day 먼 순)</option>
+        <option value="title-asc">법안명 가나다순</option>
+        <option value="title-desc">법안명 역순</option>
+        <option value="dept-asc">소관부처 가나다순</option>
+      </select>
+      <input type="search" id="search-input" placeholder="법안명 또는 소관부처 검색..." />
+    </div>
   </nav>
 
   <div class="count-bar" id="count-bar"></div>
@@ -314,9 +340,12 @@
 
   <script>
     const MS_PER_DAY = 24 * 60 * 60 * 1000;
+    const DEADLINE_HOUR_KST = 18;
 
     let bills = [];
     let currentFilter = "ALL";
+    let currentDept = "ALL";
+    let currentSort = "dday-asc";
     let searchKeyword = "";
     let selectedBill = null;
     let currentTab = "overview";
@@ -324,6 +353,8 @@
     const listEl = document.getElementById("bill-list");
     const countEl = document.getElementById("count-bar");
     const buttons = document.querySelectorAll(".filter-btn");
+    const deptSelect = document.getElementById("dept-select");
+    const sortSelect = document.getElementById("sort-select");
     const searchInput = document.getElementById("search-input");
 
     const modalEl = document.getElementById("detail-modal");
@@ -413,16 +444,18 @@
 
         const lbicId = String(d.lbicId ?? "").trim();
         const mappingId = String(d.mappingLbicId ?? "").trim();
-        const govId = (lbicId && lbicId !== "0")
-          ? lbicId
-          : (mappingId && mappingId !== "0" ? mappingId : "");
+        const govId =
+          lbicId && lbicId !== "0"
+            ? lbicId
+            : mappingId && mappingId !== "0"
+              ? mappingId
+              : "";
 
         if (govId) {
           return `https://opinion.lawmaking.go.kr/lmSts/govLm/${encodeURIComponent(govId)}/detailRP`;
         }
 
-        const isRestXml = /\/rest\/ogLmPp/i.test(rawUrl) || /\.xml(\?|$)/i.test(rawUrl);
-        if (!rawUrl || isRestXml) {
+        if (!rawUrl || /\/rest\/ogLmPp/i.test(rawUrl) || /\.xml(\?|$)/i.test(rawUrl)) {
           return "https://opinion.lawmaking.go.kr";
         }
       }
@@ -430,12 +463,11 @@
       return rawUrl;
     }
 
-    function getTodayStart() {
-      const now = new Date();
-      return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    function getDeptLabel(bill) {
+      return decodeHtmlEntities(bill.dept ?? "") || "소관 미상";
     }
 
-    function parseDateValue(rawDate) {
+    function parseDateParts(rawDate) {
       if (!rawDate) return null;
       const str = String(rawDate).trim();
       if (!str || str === "미정" || str === "-") return null;
@@ -457,61 +489,40 @@
       }
 
       if (!year || month < 1 || month > 12 || day < 1 || day > 31) return null;
-      const dt = new Date(year, month - 1, day);
+      const check = new Date(Date.UTC(year, month - 1, day));
       if (
-        dt.getFullYear() !== year ||
-        dt.getMonth() !== month - 1 ||
-        dt.getDate() !== day
+        check.getUTCFullYear() !== year ||
+        check.getUTCMonth() !== month - 1 ||
+        check.getUTCDate() !== day
       ) {
         return null;
       }
-      return dt;
+      return { year, month, day };
     }
 
-    function getEndDate(bill) {
-      const d = bill.detail || {};
-      const candidateDate = bill.endDate || d.edYd || d.NOTI_ED_DT || "";
-      return parseDateValue(candidateDate);
+    function getDeadlineKstMs(rawDate) {
+      const p = parseDateParts(rawDate);
+      if (!p) return null;
+      // KST (UTC+9) 기준 마감일 18:00:00의 epoch ms
+      return Date.UTC(p.year, p.month - 1, p.day, DEADLINE_HOUR_KST - 9, 0, 0, 0);
     }
 
     function getRemainingDays(bill) {
-      const endDt = getEndDate(bill);
-      if (endDt) {
-        const today = getTodayStart();
-        return Math.round((endDt.getTime() - today.getTime()) / MS_PER_DAY);
+      const d = bill.detail || {};
+      const deadlineMs = getDeadlineKstMs(bill.endDate || d.edYd || d.NOTI_ED_DT || "");
+      if (deadlineMs !== null) {
+        const diffMs = deadlineMs - Date.now();
+        if (diffMs <= 0) return -1;
+        return Math.floor(diffMs / MS_PER_DAY);
       }
 
       const ddayStr = String(bill.dday ?? "").trim();
-      if (ddayStr === "D-Day") return 0;
-      const dMatch = ddayStr.match(/^D-(-?\d+)$/i);
-      if (dMatch) {
-        return Number(dMatch[1]);
-      }
+      if (ddayStr === "마감") return -1;
+      if (ddayStr === "D-Day" || ddayStr === "D-0") return 0;
+      const match = ddayStr.match(/^D-(-?\d+)$/i);
+      if (match) return Number(match[1]);
 
       return null;
-    }
-
-    function compareBillsByUrgency(a, b) {
-      const daysA = getRemainingDays(a);
-      const daysB = getRemainingDays(b);
-
-      if (daysA !== null && daysB !== null) {
-        if (daysA !== daysB) return daysA - daysB;
-      } else if (daysA !== null) {
-        return -1;
-      } else if (daysB !== null) {
-        return 1;
-      }
-
-      const endA = getEndDate(a);
-      const endB = getEndDate(b);
-      if (endA && endB && endA.getTime() !== endB.getTime()) {
-        return endA.getTime() - endB.getTime();
-      }
-
-      const titleA = decodeHtmlEntities(a.title || "");
-      const titleB = decodeHtmlEntities(b.title || "");
-      return titleA.localeCompare(titleB, "ko");
     }
 
     function isOpenBill(bill) {
@@ -519,31 +530,103 @@
       if (days !== null) {
         return days >= 0;
       }
+      return String(bill.dday ?? "").trim() !== "마감";
+    }
 
-      const ddayStr = String(bill.dday ?? "").trim();
-      if (ddayStr === "마감") return false;
-      return true;
+    function formatDdayLabel(bill) {
+      const days = getRemainingDays(bill);
+      if (days !== null) {
+        if (days < 0) return "마감";
+        return `D-${days}`;
+      }
+      const raw = String(bill.dday ?? "").trim();
+      if (!raw || raw === "D-Day") return raw === "D-Day" ? "D-0" : "진행중";
+      return raw;
+    }
+
+    function syncDeptOptions() {
+      const openSourceBills = bills.filter(
+        (bill) => isOpenBill(bill) && (currentFilter === "ALL" || bill.source === currentFilter)
+      );
+      const deptCounts = new Map();
+
+      for (const bill of openSourceBills) {
+        const dept = getDeptLabel(bill);
+        deptCounts.set(dept, (deptCounts.get(dept) ?? 0) + 1);
+      }
+
+      const sortedDepts = [...deptCounts.entries()].sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        return a[0].localeCompare(b[0], "ko");
+      });
+
+      if (currentDept !== "ALL" && !deptCounts.has(currentDept)) {
+        currentDept = "ALL";
+      }
+
+      const optionsHtml = [
+        `<option value="ALL">소관부처 전체 (${openSourceBills.length})</option>`,
+        ...sortedDepts.map(
+          ([dept, count]) =>
+            `<option value="${escapeHtml(dept)}">${escapeHtml(dept)} (${count})</option>`
+        ),
+      ].join("");
+
+      deptSelect.innerHTML = optionsHtml;
+      deptSelect.value = currentDept;
+    }
+
+    function compareBills(a, b) {
+      if (currentSort === "title-asc" || currentSort === "title-desc") {
+        const cmp = decodeHtmlEntities(a.title ?? "").localeCompare(
+          decodeHtmlEntities(b.title ?? ""),
+          "ko"
+        );
+        return currentSort === "title-asc" ? cmp : -cmp;
+      }
+
+      if (currentSort === "dept-asc") {
+        const cmp = getDeptLabel(a).localeCompare(getDeptLabel(b), "ko");
+        if (cmp !== 0) return cmp;
+      }
+
+      const daysA = getRemainingDays(a);
+      const daysB = getRemainingDays(b);
+
+      if (daysA !== null && daysB !== null && daysA !== daysB) {
+        return currentSort === "dday-desc" ? daysB - daysA : daysA - daysB;
+      }
+      if (daysA !== null && daysB === null) return -1;
+      if (daysA === null && daysB !== null) return 1;
+
+      return decodeHtmlEntities(a.title ?? "").localeCompare(
+        decodeHtmlEntities(b.title ?? ""),
+        "ko"
+      );
     }
 
     function renderBills() {
       const openBills = bills.filter(isOpenBill);
       const keyword = searchKeyword.toLowerCase();
-
       const filtered = openBills
         .filter((bill) => {
           const matchSource = currentFilter === "ALL" || bill.source === currentFilter;
+          const deptLabel = getDeptLabel(bill);
+          const matchDept = currentDept === "ALL" || deptLabel === currentDept;
           const title = decodeHtmlEntities(bill.title ?? "").toLowerCase();
-          const dept = decodeHtmlEntities(bill.dept ?? "").toLowerCase();
+          const dept = deptLabel.toLowerCase();
           const summary = decodeHtmlEntities(bill.summary ?? "").toLowerCase();
           const matchText =
             title.includes(keyword) ||
             dept.includes(keyword) ||
             summary.includes(keyword);
-          return matchSource && matchText;
+          return matchSource && matchDept && matchText;
         })
-        .sort(compareBillsByUrgency);
+        .sort(compareBills);
 
-      countEl.textContent = `진행 중 표시: ${filtered.length}건 (마감 임박순)`;
+      const sortLabel = sortSelect.options[sortSelect.selectedIndex]?.textContent || "";
+      const deptTextInfo = currentDept === "ALL" ? "전체 소관부처" : currentDept;
+      countEl.textContent = `진행 중 표시: ${filtered.length}건 (진행 중 전체 ${openBills.length}건) · ${deptTextInfo} · ${sortLabel}`;
 
       if (filtered.length === 0) {
         listEl.innerHTML = `<div class="status-box">마감되지 않은 조건 일치 입법예고 안건이 없습니다.</div>`;
@@ -553,10 +636,10 @@
       listEl.innerHTML = filtered.map((bill) => {
         const sourceLabel = escapeHtml(bill.source || "정부");
         const sourceClass = bill.source === "정부" ? "badge-gov" : "badge-asm";
-        const ddayText = escapeHtml(bill.dday || "진행중");
+        const ddayText = escapeHtml(formatDdayLabel(bill));
         const endDateText = escapeHtml(bill.endDate || "미정");
         const titleText = escapeHtml(decodeHtmlEntities(bill.title || "제목 없음"));
-        const deptText = escapeHtml(decodeHtmlEntities(bill.dept || "소관 미상"));
+        const deptText = escapeHtml(getDeptLabel(bill));
         const summaryText = escapeHtml(decodeHtmlEntities(bill.summary || ""));
         const safeUrl = sanitizeUrl(getOfficialPageUrl(bill));
         const fileCount = bill.source === "국회" ? 0 : (Array.isArray(bill.files) ? bill.files.length : 0);
@@ -569,7 +652,7 @@
           <article class="card">
             <div class="badge-row">
               <span class="badge ${sourceClass}">${sourceLabel}</span>
-              <span class="badge badge-dday">${ddayText} (마감 ${endDateText})</span>
+              <span class="badge badge-dday">${ddayText} (마감 ${endDateText} 18:00)</span>
             </div>
             <h2 class="title">${titleText}</h2>
             <div class="meta">소관: ${deptText}</div>
@@ -586,7 +669,7 @@
 
       document.querySelectorAll(".detail-btn").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const target = bills.find((b) => String(b.id) === String(btn.dataset.id));
+          const target = openBills.find((b) => String(b.id) === String(btn.dataset.id));
           if (target) openDetailModal(target, "overview");
         });
       });
@@ -618,10 +701,10 @@
             <tr><th>식별번호 / 의안번호</th><td>${escapeHtml(d.ogLmPpSeq || d.BILL_NO || "-")}</td></tr>
             <tr><th>입법예고명 / 법률안명</th><td>${escapeHtml(decodeHtmlEntities(d.lsNm || d.BILL_NAME || selectedBill.title || "-"))}</td></tr>
             <tr><th>예고 안내 / 제안자</th><td>${escapeHtml(decodeHtmlEntities(d.asndOfiNm || d.PROPOSER || "-"))}</td></tr>
-            <tr><th>부서명 / 소관위원회</th><td>${escapeHtml(decodeHtmlEntities(d.asndDptNm || d.CURR_COMMITTEE || selectedBill.dept || "-"))}</td></tr>
+            <tr><th>부서 명 / 소관위원회</th><td>${escapeHtml(decodeHtmlEntities(d.asndDptNm || d.CURR_COMMITTEE || selectedBill.dept || "-"))}</td></tr>
             <tr><th>입법형식 / 대수</th><td>${escapeHtml(decodeHtmlEntities(d.lmTpNm || (d.AGE ? `${d.AGE}대` : "") || "-"))}</td></tr>
             <tr><th>법령종류 / 제안자구분</th><td>${escapeHtml(decodeHtmlEntities(d.lsClsNm || d.PROPOSER_KIND_CD || "-"))}</td></tr>
-            <tr><th>예고기간 / 마감일</th><td>${escapeHtml(d.stYd ? `${d.stYd} ~ ` : "")}${escapeHtml(d.edYd || d.NOTI_ED_DT || selectedBill.endDate || "-")}</td></tr>
+            <tr><th>예고기간 / 마감일</th><td>${escapeHtml(d.stYd ? `${d.stYd} ~ ` : "")}${escapeHtml(d.edYd || d.NOTI_ED_DT || selectedBill.endDate || "-")} (KST 18:00)</td></tr>
             <tr><th>조회수</th><td>${escapeHtml(d.readCnt || "-")}</td></tr>
           </table>
         `;
@@ -653,7 +736,7 @@
           const safeName = escapeHtml(decodeHtmlEntities(file.name || "다운로드 파일"));
           const safeCat = escapeHtml(decodeHtmlEntities(file.category || "파일"));
           const dlBtn = safeFileUrl
-            ? `<a class="download-link" href="${safeFileUrl}" target="_blank" rel="noopener noreferrer">다운로드</a>`
+            ? `<a class="download-link" href="${safeFileUrl}" target="_blank" rel="noopener noreferrer">열기 / 다운로드</a>`
             : `<span class="meta">링크 없음</span>`;
 
           return `
@@ -717,8 +800,19 @@
         buttons.forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         currentFilter = btn.dataset.type;
+        syncDeptOptions();
         renderBills();
       });
+    });
+
+    deptSelect.addEventListener("change", (e) => {
+      currentDept = e.target.value;
+      renderBills();
+    });
+
+    sortSelect.addEventListener("change", (e) => {
+      currentSort = e.target.value;
+      renderBills();
     });
 
     searchInput.addEventListener("input", (e) => {
@@ -732,6 +826,7 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         bills = Array.isArray(data) ? data : [];
+        syncDeptOptions();
         renderBills();
       } catch (err) {
         countEl.textContent = "";
