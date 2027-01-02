@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: update-bill-json
+  cancel-in-progress: false
+
 jobs:
   update-bills:
     runs-on: ubuntu-latest
